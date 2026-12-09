@@ -463,6 +463,13 @@ const MAX_FLING_VELOCITY: f32 = 8000.;
 /// of its own.)
 const MOMENTUM_STOP_VELOCITY: f32 = 10.;
 
+/// A touch catches a fling (it stops the content and is never a tap) only
+/// while the fling moves at least this fast, in pixels per second: about
+/// 1.7 px per frame at 60 Hz. The exponential model coasts for a long time
+/// below this speed, where the content looks still; a touch there stops the
+/// momentum and is recognized normally, so the tap the user aims is not lost.
+const CATCH_MIN_VELOCITY: f32 = 100.;
+
 /// How far back the release-velocity estimate looks. Samples older than this
 /// reflect an earlier part of the gesture, not the speed at release.
 const VELOCITY_WINDOW: Duration = Duration::from_millis(100);
@@ -576,6 +583,19 @@ struct Momentum {
     emitted_distance: f32,
 }
 
+impl Momentum {
+    /// The fling's speed at `now`, in pixels per second.
+    fn speed_at(&self, physics: ScrollPhysics, now: Instant) -> f32 {
+        let elapsed = now.duration_since(self.started_at);
+        if elapsed >= self.duration {
+            return 0.;
+        }
+        let step = Duration::from_millis(10);
+        let ahead = physics.fling_distance(self.speed, elapsed + step);
+        (ahead - physics.fling_distance(self.speed, elapsed)) / step.as_secs_f32()
+    }
+}
+
 impl TouchGestureRecognizer {
     pub(crate) fn new(tuning: GestureTuning) -> Self {
         Self {
@@ -607,7 +627,8 @@ impl TouchGestureRecognizer {
                         Point::default(),
                         TouchPhase::Ended,
                     )));
-                    Some(momentum.axis)
+                    (momentum.speed_at(self.tuning.scroll_physics, now) >= CATCH_MIN_VELOCITY)
+                        .then_some(momentum.axis)
                 } else {
                     None
                 };
@@ -987,6 +1008,18 @@ impl TouchGestureRecognizer {
 
     pub(crate) fn has_momentum(&self) -> bool {
         self.momentum.is_some()
+    }
+
+    /// Ends the fling at once, for example because its scroll container is
+    /// at its edge. Returns the scroll event that closes the synthetic
+    /// scroll stream, or `None` when no fling is in progress.
+    pub(crate) fn end_momentum(&mut self) -> Option<RecognizedTouchGesture> {
+        let momentum = self.momentum.take()?;
+        Some(RecognizedTouchGesture::Scroll(scroll_event(
+            momentum.position,
+            Point::default(),
+            TouchPhase::Ended,
+        )))
     }
 
     /// Advances post-fling momentum by one frame, returning the scroll step
@@ -1787,6 +1820,81 @@ mod tests {
             panic!("expected scroll, got {recognized:?}");
         };
         assert_eq!(scroll.touch_phase, TouchPhase::Ended);
+    }
+
+    /// Starts a fast upward fling (about 2000 px/s) at `now`.
+    fn fling(recognizer: &mut TouchGestureRecognizer, now: Instant) {
+        recognizer.handle_event_at(
+            &touch_event(TouchId(1), TouchPhase::Started, 100., 300.),
+            now,
+        );
+        for step in 1..=3 {
+            recognizer.handle_event_at(
+                &touch_event(
+                    TouchId(1),
+                    TouchPhase::Moved,
+                    100.,
+                    300. - step as f32 * 33.,
+                ),
+                now + Duration::from_millis(step * 16),
+            );
+        }
+        recognizer.handle_event_at(
+            &touch_event(TouchId(1), TouchPhase::Ended, 100., 201.),
+            now + Duration::from_millis(48),
+        );
+        assert!(recognizer.has_momentum());
+    }
+
+    #[test]
+    fn a_touch_on_a_fling_that_looks_still_stops_it_and_can_tap() {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        let now = Instant::now();
+        fling(&mut recognizer, now);
+        let momentum = recognizer.momentum.as_ref().unwrap();
+        let physics = recognizer.tuning.scroll_physics;
+        // Find when the fling has slowed below the catch speed, while it
+        // still runs.
+        let mut late = momentum.started_at;
+        while momentum.speed_at(physics, late) >= CATCH_MIN_VELOCITY {
+            late += Duration::from_millis(50);
+        }
+        assert!(late < momentum.started_at + momentum.duration);
+
+        let started = recognizer.handle_event_at(
+            &touch_event(TouchId(2), TouchPhase::Started, 100., 200.),
+            late,
+        );
+        // The touch stops the momentum...
+        assert!(!recognizer.has_momentum());
+        assert!(matches!(
+            started.as_slice(),
+            [RecognizedTouchGesture::Scroll(scroll)] if scroll.touch_phase == TouchPhase::Ended
+        ));
+        // ...and its release is a tap.
+        let recognized = recognizer.handle_event_at(
+            &touch_event(TouchId(2), TouchPhase::Ended, 100., 200.),
+            late + Duration::from_millis(80),
+        );
+        assert!(
+            recognized
+                .iter()
+                .any(|gesture| matches!(gesture, RecognizedTouchGesture::Tap { .. })),
+            "expected a tap, got {recognized:?}"
+        );
+    }
+
+    #[test]
+    fn end_momentum_closes_the_scroll_stream() {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        fling(&mut recognizer, Instant::now());
+        let Some(RecognizedTouchGesture::Scroll(scroll)) = recognizer.end_momentum() else {
+            panic!("expected a closing scroll event");
+        };
+        assert_eq!(scroll.touch_phase, TouchPhase::Ended);
+        assert!(scroll.delta.pixel_delta(px(16.)).is_zero());
+        assert!(!recognizer.has_momentum());
+        assert!(recognizer.end_momentum().is_none());
     }
 
     #[test]

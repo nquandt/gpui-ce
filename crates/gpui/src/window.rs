@@ -1208,6 +1208,9 @@ pub struct Window {
     window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
     touch_gestures: TouchGestureRecognizer,
+    /// What the scroll containers reported for the current fling step:
+    /// `None` when none reported, else whether any of them moved.
+    momentum_step_moved: Option<bool>,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
@@ -1906,6 +1909,7 @@ impl Window {
                     .gestures()
                     .map_or_else(GestureTuning::default, |gestures| gestures.tuning()),
             ),
+            momentum_step_moved: None,
             touch_prediction_enabled: true,
             long_press_timer: None,
             long_press_capture: None,
@@ -5604,10 +5608,34 @@ impl Window {
         }));
     }
 
+    /// Called by a scroll container for each scroll step that it handles:
+    /// whether the step moved its content. A fling step that no container
+    /// could move ends the fling (see `schedule_touch_momentum_tick`).
+    pub fn report_scroll_step(&mut self, moved: bool) {
+        self.momentum_step_moved = Some(self.momentum_step_moved.unwrap_or(false) || moved);
+    }
+
     fn schedule_touch_momentum_tick(&mut self) {
         self.on_next_frame(|window, cx| {
             if let Some(gesture) = window.touch_gestures.tick_momentum() {
+                let moves = matches!(
+                    &gesture,
+                    RecognizedTouchGesture::Scroll(scroll)
+                        if scroll.touch_phase == crate::TouchPhase::Moved
+                            && !scroll.delta.pixel_delta(px(16.)).is_zero()
+                );
+                window.momentum_step_moved = None;
                 window.dispatch_recognized_touch_gesture(gesture, cx);
+                // A fling at the edge of its container moves nothing. End it
+                // now: else it runs on where it cannot be seen, and the next
+                // touch catches it instead of tapping. Containers that do not
+                // report keep the full fling.
+                if moves
+                    && window.momentum_step_moved == Some(false)
+                    && let Some(end) = window.touch_gestures.end_momentum()
+                {
+                    window.dispatch_recognized_touch_gesture(end, cx);
+                }
             }
             if window.touch_gestures.has_momentum() {
                 window.schedule_touch_momentum_tick();
