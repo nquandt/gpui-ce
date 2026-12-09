@@ -185,13 +185,24 @@ impl A11yMirror {
             self.focused.set(Some(focus));
             if focus != ROOT {
                 let nodes = self.nodes.borrow();
-                if let Some(target) = nodes.get(&focus) {
+                // Only when DOM focus is already in the mirror (keyboard
+                // navigation or assistive technology). Otherwise the hidden
+                // input has it, and taking it away would stop key events
+                // from reaching GPUI.
+                if let Some(target) = nodes.get(&focus).filter(|_| self.has_dom_focus()) {
                     self.shared.syncing_focus.set(true);
                     let _ = target.element.focus();
                     self.shared.syncing_focus.set(false);
                 }
             }
         }
+    }
+
+    /// The focused DOM element is in the mirror.
+    fn has_dom_focus(&self) -> bool {
+        self.document
+            .active_element()
+            .is_some_and(|active| self.container.contains(Some(&active)))
     }
 
     fn ensure_element(&self, id: NodeId, role: Role) {
@@ -215,8 +226,11 @@ impl A11yMirror {
 
         let mut listeners = Vec::new();
         if is_interactive(role) {
+            // Focusable, but `pointer-events` stays `none` (inherited from the
+            // container): a click, a wheel or a touch on the element must reach
+            // the canvas below. Assistive technology activates the element
+            // through its `click` event, which does not hit-test.
             let _ = element.set_attribute("tabindex", "0");
-            let _ = element.style().set_property("pointer-events", "auto");
 
             let shared = self.shared.clone();
             let on_click =
